@@ -87,6 +87,9 @@ python main.py --merge --file ride.fit [--file ride2.fit] [--name NAME]   # offl
 - `process_merge()` / `process_merge_files()` → `_merge_rides()`: rides grouped by the
   overlapping watch recording, merged by `FitMergeService` (lossless `fit_codec`),
   watch activity replaced via `GarminService.replace_activity()` (backup in `backups/`)
+- Sources (`services/ride_sources.py`): MyWhoosh (online + `--file`) and VeloPopuli
+  (`--file` only, detected by `velopopuli-*.fit` filename or `--source`). A source only
+  defines naming and file recognition; the merge is platform independent.
 - MyWhoosh allows one session per account: login fails with "already logged in from
   another device" while the app is logged in elsewhere → use `--file`
 

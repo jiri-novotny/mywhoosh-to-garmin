@@ -220,6 +220,16 @@ Activities are named like online ones, `MyWhoosh - <ride name>`:
 
 Only Garmin credentials are required in this mode.
 
+**VeloPopuli files** work the same way in offline mode. They are recognised by their
+download filename (`velopopuli-....fit`), or pass `--source velopopuli`:
+
+```bash
+python main.py --merge --file ~/Documents/workouts/velopopuli-2026-12-05-0722-pilsen-gravel-unpaved-cycling.fit
+```
+
+The activity is named `VeloPopuli - <place> Virtual Ride` from Garmin's location name
+(e.g. "VeloPopuli - Pilsen Virtual Ride"), or `--name` (prefix added if missing).
+
 Note: deleting the watch activity also removes anything you added to it in Garmin Connect
 (notes, gear, photos). To restore an original, upload its file from `./backups`.
 

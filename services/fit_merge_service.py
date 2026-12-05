@@ -105,7 +105,7 @@ class FitMergeService:
         rides = [self._load_virtual_ride(p, watch_records) for p in mywhoosh_fit_paths]
         rides.sort(key=lambda r: r.start)
         for p, r in zip(mywhoosh_fit_paths, rides):
-            self.logger.info(f"MyWhoosh ride {os.path.basename(p)}: clock offset {r.offset:+d}s, "
+            self.logger.info(f"Virtual ride {os.path.basename(p)}: clock offset {r.offset:+d}s, "
                              f"{len(r.samples)} samples")
 
         track = self._rewrite_records(watch_records, rides)

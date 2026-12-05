@@ -1,5 +1,7 @@
 """Tests for the lossless FIT codec and the MyWhoosh + watch merge."""
 
+import os
+
 import pytest
 from fit_tool.fit_file import FitFile
 from fit_tool.fit_file_builder import FitFileBuilder
@@ -320,3 +322,43 @@ def test_online_download_records_route_name(tmp_path):
     processor.fit_merge_service.route_id = lambda path: 85
     processor._ride_file({'path': None, 'activity': {}, 'title': 'MyWhoosh - Mount Grizzly'})
     assert cache.get(85) == "Mount Grizzly"
+
+
+# --- VeloPopuli ---------------------------------------------------------------
+
+from services.ride_sources import MYWHOOSH, VELOPOPULI, detect_source, is_platform_upload  # noqa: E402
+
+
+def test_detect_source_and_platform_upload(tmp_path):
+    vp = tmp_path / "velopopuli-2026-12-05-0722-pilsen-gravel-unpaved-cycling.fit"
+    _make_mywhoosh(vp, start_offset=0, duration=10, clock_skew=0)   # manufacturer != Garmin
+    watch = tmp_path / "watch.fit"
+    _make_watch(watch, duration=10)                                 # manufacturer Garmin
+    assert detect_source(str(vp)) is VELOPOPULI
+    assert detect_source(str(watch)) is MYWHOOSH                    # default
+    assert is_platform_upload(str(vp))
+    assert not is_platform_upload(str(watch))
+
+
+def test_velopopuli_names():
+    assert ActivityProcessor._name_from_garmin({'activityName': 'Pilsen Virtual Cycling'}, VELOPOPULI) == \
+        'VeloPopuli - Pilsen Virtual Ride'
+    assert VELOPOPULI.with_prefix('Pilsen Virtual Ride') == 'VeloPopuli - Pilsen Virtual Ride'
+    assert VELOPOPULI.with_prefix('VeloPopuli - X') == 'VeloPopuli - X'
+
+
+def test_offline_velopopuli_file_named_from_garmin_place(tmp_path):
+    processor, ride, garmin = _offline_processor(tmp_path, RouteNameCache(str(tmp_path / "r.json")))
+    vp = tmp_path / "velopopuli-2026-12-05-0722-pilsen-gravel-unpaved-cycling.fit"
+    os.rename(ride, vp)
+    processor.process_merge_files([str(vp)], backup_dir=str(tmp_path / "bak"))
+    name = _uploaded_name(garmin)
+    assert name({'activityName': 'Pilsen Virtual Cycling'}) == "VeloPopuli - Pilsen Virtual Ride"
+    assert processor.route_names.get(90) is None   # route cache is MyWhoosh only
+
+
+def test_offline_velopopuli_name_option(tmp_path):
+    processor, ride, garmin = _offline_processor(tmp_path, RouteNameCache(str(tmp_path / "r.json")))
+    processor.process_merge_files([ride], name="Pilsen Virtual Ride", source="velopopuli",
+                                  backup_dir=str(tmp_path / "bak"))
+    assert _uploaded_name(garmin) == "VeloPopuli - Pilsen Virtual Ride"

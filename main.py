@@ -156,6 +156,12 @@ def main() -> int:
              'MyWhoosh API (no MyWhoosh login). Repeat for several rides.'
     )
     parser.add_argument(
+        '--source',
+        choices=['mywhoosh', 'velopopuli'],
+        help='With --file: platform of the files (default: auto-detect; VeloPopuli files '
+             'are recognised by their "velopopuli-..." filename)'
+    )
+    parser.add_argument(
         '--name',
         help='With --file: activity name on Garmin Connect (default: keep the name Garmin assigns)'
     )
@@ -168,8 +174,8 @@ def main() -> int:
     parser.add_argument('--backup-dir', default='backups',
                         help='Where original watch FIT files are saved before replacing (default: backups)')
     args = parser.parse_args()
-    if (args.file or args.name) and not args.merge:
-        parser.error('--file/--name require --merge')
+    if (args.file or args.name or args.source) and not args.merge:
+        parser.error('--file/--name/--source require --merge')
     
     try:
         # Load configuration
@@ -222,6 +228,7 @@ def main() -> int:
             stats = processor.process_merge_files(
                 args.file,
                 name=args.name,
+                source=args.source,
                 dry_run=args.dry_run,
                 output_dir=args.output_dir,
                 backup_dir=args.backup_dir,

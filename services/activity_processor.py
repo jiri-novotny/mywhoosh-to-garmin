@@ -9,6 +9,7 @@ from services.fit_file_service import FitFileService
 from services.fit_merge_service import FitMergeService
 from services.garmin_service import GarminService
 from services.route_names import RouteNameCache
+from services.ride_sources import MYWHOOSH, SOURCES, RideSource, detect_source, is_platform_upload
 
 
 class ActivityProcessor:
@@ -345,7 +346,6 @@ class ActivityProcessor:
     # Merge mode: MyWhoosh route + watch recording -> one Garmin activity
     # ------------------------------------------------------------------
 
-    MYWHOOSH_TITLE_PREFIX = "MyWhoosh - "
     # Extra MyWhoosh rides fetched so that every ride inside a watch recording is
     # merged, even if some of them fall outside the requested limit.
     LOOKAHEAD = 10
@@ -364,43 +364,26 @@ class ActivityProcessor:
         h, m, sec = duration.split(':')
         return start, start + timedelta(hours=int(h), minutes=int(m), seconds=float(sec))
 
-    @classmethod
-    def _merged_name(cls, rides: List[Dict[str, Any]]) -> str:
+    @staticmethod
+    def _merged_name(rides: List[Dict[str, Any]], source: RideSource = MYWHOOSH) -> str:
         titles = []
         for ride in rides:
             title = ride.get('title') or ride.get('name') or ride.get('routeName') or 'Ride'
-            if title.startswith(cls.MYWHOOSH_TITLE_PREFIX):
-                title = title[len(cls.MYWHOOSH_TITLE_PREFIX):]
-            titles.append(title)
-        return cls.MYWHOOSH_TITLE_PREFIX + " + ".join(titles)
-
-    @classmethod
-    def _strip_prefix(cls, title: Optional[str]) -> Optional[str]:
-        if title and title.startswith(cls.MYWHOOSH_TITLE_PREFIX):
-            title = title[len(cls.MYWHOOSH_TITLE_PREFIX):]
-        return title or None
-
-    @classmethod
-    def _with_prefix(cls, title: str) -> str:
-        return title if title.startswith(cls.MYWHOOSH_TITLE_PREFIX) else cls.MYWHOOSH_TITLE_PREFIX + title
+            titles.append(source.strip_prefix(title) or title)
+        return source.prefix + " + ".join(titles)
 
     VIRTUAL_NAME_SUFFIXES = (" Virtual Cycling", " Virtual Ride", " Cycling")
 
     @classmethod
-    def _name_from_garmin(cls, activity: Dict[str, Any]) -> Optional[str]:
-        """'Mompós Virtual Cycling' (Garmin's location-based name) -> 'MyWhoosh - Mompós'."""
+    def _name_from_garmin(cls, activity: Dict[str, Any], source: RideSource = MYWHOOSH) -> Optional[str]:
+        """Name from Garmin's location-based name, e.g. 'Mompós Virtual Cycling' ->
+        'MyWhoosh - Mompós', 'Pilsen Virtual Cycling' -> 'VeloPopuli - Pilsen Virtual Ride'."""
         place = (activity.get('activityName') or '').strip()
         for suffix in cls.VIRTUAL_NAME_SUFFIXES:
             if place.endswith(suffix):
                 place = place[:-len(suffix)].strip()
                 break
-        return cls.MYWHOOSH_TITLE_PREFIX + place if place else None
-
-    @staticmethod
-    def _is_mywhoosh_file(path: str) -> bool:
-        """MyWhoosh FIT files carry a 'mywhoosh.whoosh...' developer application id."""
-        with open(path, 'rb') as f:
-            return b'mywhoosh' in f.read()
+        return source.place_template.format(place=place) if place else None
 
     def process_merge(self, limit: int = 1, dry_run: bool = False,
                       output_dir: str = 'merged', backup_dir: str = 'backups') -> dict:
@@ -426,19 +409,24 @@ class ActivityProcessor:
 
         listing = self.mywhoosh_service.get_activities(limit=limit + self.LOOKAHEAD)
         candidates = [{'id': a['id'], 'title': a.get('title') or a.get('name'),
-                       'window': self._mywhoosh_window(a), 'activity': a, 'path': None}
+                       'window': self._mywhoosh_window(a), 'activity': a, 'path': None,
+                       'source': MYWHOOSH}
                       for a in listing]
         return self._merge_rides(candidates[:limit], candidates, dry_run, output_dir, backup_dir)
 
     def process_merge_files(self, paths: List[str], name: Optional[str] = None, dry_run: bool = False,
-                            output_dir: str = 'merged', backup_dir: str = 'backups') -> dict:
-        """Offline variant of process_merge: MyWhoosh FIT files given locally, no MyWhoosh login.
+                            output_dir: str = 'merged', backup_dir: str = 'backups',
+                            source: Optional[str] = None) -> dict:
+        """Offline variant of process_merge: virtual-ride FIT files given locally, no MyWhoosh login.
 
         Args:
-            paths: MyWhoosh FIT files (several rides inside one watch recording are merged together)
-            name: Activity name on Garmin ("MyWhoosh - " is prepended if missing). Default:
-                "MyWhoosh - <route>" if the route was seen online before (route cache),
-                otherwise "MyWhoosh - <place>" from the name Garmin assigns.
+            paths: FIT files from MyWhoosh or VeloPopuli (several rides inside one watch
+                recording are merged together)
+            name: Activity name on Garmin (the source prefix, e.g. "MyWhoosh - ", is
+                prepended if missing). Default for MyWhoosh: "MyWhoosh - <route>" if the
+                route is in the route cache; otherwise built from Garmin's location name
+                ("MyWhoosh - <place>", "VeloPopuli - <place> Virtual Ride").
+            source: Platform key ('mywhoosh', 'velopopuli'); auto-detected per file if None
         """
         self._log_merge_header(dry_run)
         self.garmin_service.authenticate()
@@ -449,20 +437,27 @@ class ActivityProcessor:
             try:
                 window = self.fit_merge_service.time_window(path)
             except Exception as e:
-                self.logger.error(f"Cannot read MyWhoosh file {path}: {e}")
+                self.logger.error(f"Cannot read FIT file {path}: {e}")
                 stats_errors += 1
                 continue
-            route_id = self.fit_merge_service.route_id(path)
-            title = self.route_names.get(route_id)
-            self.logger.info(f"File {path}: {window[0]:%Y-%m-%d %H:%M:%S} - {window[1]:%H:%M:%S} UTC, "
-                             f"route {route_id}: {title or 'name unknown (not ridden online yet)'}")
+            ride_source = SOURCES[source] if source else detect_source(path)
+            title = None
+            details = ''
+            if ride_source is MYWHOOSH:  # route ids are MyWhoosh specific
+                route_id = self.fit_merge_service.route_id(path)
+                title = self.route_names.get(route_id)
+                details = f", route {route_id}: {title or 'name unknown (not ridden online yet)'}"
+            self.logger.info(f"{ride_source.label} file {path}: "
+                             f"{window[0]:%Y-%m-%d %H:%M:%S} - {window[1]:%H:%M:%S} UTC{details}")
             rides.append({'id': os.path.abspath(path), 'title': title, 'window': window,
-                          'activity': None, 'path': path})
-        if name:
-            name = self._with_prefix(name)
-            if len(rides) == 1:  # remember it, so the next file of this route is named automatically
+                          'activity': None, 'path': path, 'source': ride_source})
+        if name and rides:
+            ride_source = rides[0]['source']
+            name = ride_source.with_prefix(name)
+            if len(rides) == 1 and ride_source is MYWHOOSH:
+                # remember it, so the next file of this route is named automatically
                 self.route_names.set(self.fit_merge_service.route_id(rides[0]['path']),
-                                     self._strip_prefix(name))
+                                     ride_source.strip_prefix(name))
         stats = self._merge_rides(rides, rides, dry_run, output_dir, backup_dir, name=name)
         stats['total'] += stats_errors
         stats['errors'] += stats_errors
@@ -470,7 +465,7 @@ class ActivityProcessor:
 
     def _log_merge_header(self, dry_run: bool) -> None:
         self.logger.info("=" * 70)
-        self.logger.info(f"MyWhoosh + watch merge{' (dry run)' if dry_run else ''}")
+        self.logger.info(f"Virtual ride + watch merge{' (dry run)' if dry_run else ''}")
         self.logger.info("=" * 70)
 
     def _merge_rides(self, rides: List[Dict[str, Any]], candidates: List[Dict[str, Any]],
@@ -545,7 +540,7 @@ class ActivityProcessor:
             return ride['path'], False
         path = self.mywhoosh_service.download_activity(ride['activity'])
         try:  # remember the route name for offline files (their Title field is corrupted)
-            self.route_names.set(self.fit_merge_service.route_id(path), self._strip_prefix(ride['title']))
+            self.route_names.set(self.fit_merge_service.route_id(path), MYWHOOSH.strip_prefix(ride['title']))
         except Exception as e:
             self.logger.debug(f"Could not record route name: {e}")
         return path, True
@@ -554,27 +549,29 @@ class ActivityProcessor:
                      dry_run: bool, output_dir: str, backup_dir: str,
                      stale: Optional[List[Dict[str, Any]]] = None,
                      name: Optional[str] = None) -> None:
+        source = rides[0].get('source', MYWHOOSH)
         titles = [r['title'] for r in rides if r['title']]
         if name is None and titles:
-            name = self._merged_name([{'title': t} for t in titles])
+            name = self._merged_name([{'title': t} for t in titles], source)
+        planned = name or source.place_template.format(place='<place named by Garmin>')
         self.logger.info(f"Garmin activity {garmin_id} '{garmin.get('activityName')}' "
-                         f"<- {len(rides)} MyWhoosh ride(s): {name or 'MyWhoosh - <place named by Garmin>'}")
+                         f"<- {len(rides)} {source.label} ride(s): {planned}")
         if name is None:
-            name = self._name_from_garmin
+            name = lambda activity: self._name_from_garmin(activity, source)  # noqa: E731
 
         backup_path = os.path.join(backup_dir, f"garmin_{garmin_id}.fit")
         self.garmin_service.download_original_fit(garmin_id, backup_path)
-        if self._is_mywhoosh_file(backup_path):
-            raise RuntimeError(f"Garmin activity {garmin_id} is a MyWhoosh upload, not a watch recording")
+        if is_platform_upload(backup_path):
+            raise RuntimeError(f"Garmin activity {garmin_id} is a virtual-ride upload, not a watch recording")
 
         # Only delete leftovers that really are MyWhoosh files (kept in backups too).
         stale_ids = []
         for activity in stale or []:
             sid = int(activity['activityId'])
             path = self.garmin_service.download_original_fit(sid, os.path.join(backup_dir, f"garmin_{sid}.fit"))
-            if not self._is_mywhoosh_file(path):
+            if not is_platform_upload(path):
                 raise RuntimeError(f"Garmin activity {sid} '{activity.get('activityName')}' overlaps the "
-                                   f"watch recording but is not a MyWhoosh upload - resolve manually")
+                                   f"watch recording but is not a virtual-ride upload - resolve manually")
             stale_ids.append(sid)
 
         temp_paths = []
@@ -594,14 +591,14 @@ class ActivityProcessor:
             if dry_run:
                 self.logger.info(f"Dry run: merged file written to {merged_path}")
                 for sid in stale_ids:
-                    self.logger.info(f"Dry run: would delete duplicate MyWhoosh upload {sid}")
+                    self.logger.info(f"Dry run: would delete duplicate virtual-ride upload {sid}")
                 return
             new_id = self.garmin_service.replace_activity(
                 garmin, merged_path, backup_path, name, exclude_ids=stale_ids)
             self.logger.info(f"✓ Replaced Garmin activity {garmin_id} with merged activity {new_id}")
             for sid in stale_ids:
                 self.garmin_service.client.delete_activity(sid)
-                self.logger.info(f"Deleted duplicate MyWhoosh upload {sid} (backup in {backup_dir})")
+                self.logger.info(f"Deleted duplicate virtual-ride upload {sid} (backup in {backup_dir})")
         finally:
             for path in temp_paths:
                 self.fit_file_service.cleanup_file(path)
